@@ -191,7 +191,7 @@ impl Engine {
                     .truncate(false)
                     .share_mode(0)
                     .open(dir.join("session.lock"))
-                    .context("Cannot open the Dock profile. Close any other Dock preview first.")?,
+                    .context("Cannot open the Dock profile. Close any other Dock window first.")?,
             );
         }
         if op == "theme" {
