@@ -43,6 +43,29 @@ public sealed partial class MainWindow
 
     private static TextBlock Wrap(string text) => new() { Text = text, TextWrapping = TextWrapping.Wrap };
 
+    private static TextBlock Hint(string text)
+    {
+        var hint = Caption(text);
+        hint.TextWrapping = TextWrapping.Wrap;
+        hint.TextTrimming = TextTrimming.None;
+        return hint;
+    }
+
+    private static TextBlock DeskTitle(string text)
+    {
+        var title = Heading(text);
+        title.TextWrapping = TextWrapping.Wrap;
+        title.TextTrimming = TextTrimming.None;
+        return title;
+    }
+
+    private static StackPanel Lines(params UIElement[] children)
+    {
+        var lines = Stack(children);
+        lines.Spacing = 4;
+        return lines;
+    }
+
     private void BuildPages()
     {
         CanClosePreviewAsync = async () =>
@@ -78,7 +101,7 @@ public sealed partial class MainWindow
             if (hostIndex != 0) GoTo(0);
             else FocusField();
         }
-        StackPanel Header(bool home)
+        Panel Header(bool home)
         {
             var watch = new CheckBox { Content = "Watch every 10 s" };
             watchControls.Add(watch);
@@ -87,13 +110,10 @@ public sealed partial class MainWindow
                 SetWatch(watch.IsChecked == true);
                 if (timer.IsEnabled && !reviewing && draft.Length == 0) await GuardAsync(Scan);
             };
-            var actions = Stack();
-            actions.Orientation = Orientation.Horizontal;
-            if (home) actions.Children.Add(appearance);
-            actions.Children.Add(watch);
-            if (!home) actions.Children.Add(ActionButton("Save snapshot…", () => { FocusDesk(true); return Task.CompletedTask; }));
-            actions.Children.Add(ActionButton("Scan now", Scan, true));
-            return actions;
+            var scan = ActionButton("Scan now", Scan, true);
+            ToolTipService.SetToolTip(scan, "Scan now (F5)");
+            return home ? RustyUi.Toolbar(appearance, watch, scan) :
+                RustyUi.Toolbar(watch, ActionButton("Save snapshot…", () => { FocusDesk(true); return Task.CompletedTask; }), scan);
         }
         AddPage("This desk", "\uE7F4", new ScrollViewer { Content = desk }, Load, Header(true));
         AddPage("Compare", "\uE8B7", new ScrollViewer { Content = compare }, Load, Header(false));
@@ -172,17 +192,18 @@ public sealed partial class MainWindow
         finally { busy = false; }
     }
 
-    private static Canvas Map(Monitor[] screens)
+    private static FrameworkElement Map(Monitor[] screens, double mapHeight)
     {
-        var canvas = new Canvas { Height = 140 };
-        canvas.SizeChanged += (_, _) =>
+        if (screens.Length == 0) return Hint("No displays in this reading.");
+        var canvas = new Canvas { Height = mapHeight };
+        void Render()
         {
             canvas.Children.Clear();
-            if (screens.Length == 0 || canvas.ActualWidth <= 4) return;
+            if (canvas.ActualWidth <= 4) return;
             int left = screens.Min(s => s.Bounds.X), top = screens.Min(s => s.Bounds.Y);
             int width = screens.Max(s => s.Bounds.X + s.Bounds.W) - left;
             int height = screens.Max(s => s.Bounds.Y + s.Bounds.H) - top;
-            double scale = Math.Min(canvas.ActualWidth / width, canvas.Height / height);
+            double scale = Math.Min(canvas.ActualWidth / Math.Max(width, 1), canvas.Height / Math.Max(height, 1));
             for (int i = 0; i < screens.Length; i++)
             {
                 var screen = screens[i];
@@ -194,17 +215,63 @@ public sealed partial class MainWindow
                     Width = Math.Max(2, b.W * scale - 4), Height = Math.Max(2, b.H * scale - 4),
                     Background = (Brush)Application.Current.Resources["PreviewTint"],
                     BorderBrush = (Brush)Application.Current.Resources["PreviewAccent"],
-                    BorderThickness = new(screen.Primary ? 3 : 1), CornerRadius = new(6), Child = label
+                    BorderThickness = new(screen.Primary ? 3 : 1), CornerRadius = new(6),
+                    Child = new Viewbox { Child = label, StretchDirection = StretchDirection.DownOnly }
                 };
-                string help = $"{i + 1} · {screen.Name} · {b.W} × {b.H}{(screen.Primary ? " · Primary" : "")}";
+                string help = $"{i + 1} · {screen.Name} · {b.W} × {b.H} at ({b.X}, {b.Y}){(screen.Primary ? " · Primary" : "")}";
                 ToolTipService.SetToolTip(tile, help);
                 AutomationProperties.SetName(tile, help);
                 Canvas.SetLeft(tile, (canvas.ActualWidth - width * scale) / 2 + (b.X - left) * scale + 2);
                 Canvas.SetTop(tile, (canvas.Height - height * scale) / 2 + (b.Y - top) * scale + 2);
                 canvas.Children.Add(tile);
             }
-        };
+        }
+        canvas.SizeChanged += (_, _) => Render();
+        canvas.ActualThemeChanged += (_, _) => Render();
         return canvas;
+    }
+
+    private static Grid DisplayLine(Monitor screen, int index)
+    {
+        var b = screen.Bounds;
+        return RustyUi.Cells(
+            (RustyUi.Cell($"{index + 1}{(screen.Primary ? " · Primary" : "")} · {screen.Name}"), 1.5),
+            (RustyUi.Cell($"{b.W} × {b.H}", true), 1),
+            (RustyUi.Cell($"({b.X}, {b.Y})", true, true), 1));
+    }
+
+    private static Border MapKey(string title, Monitor[] displays)
+    {
+        var key = Lines(DeskTitle(title), Map(displays, 108));
+        for (int i = 0; i < displays.Length; i++) key.Children.Add(DisplayLine(displays[i], i));
+        return RustyUi.Inset(key);
+    }
+
+    private Border SavedDesks(DeskData data)
+    {
+        var list = Lines(DeskTitle(data.Live == null ? "Saved desks" : "Recognized hardware"));
+        if (data.Live != null)
+            list.Children.Add(Hint("Matches use hardware IDs only. Unreadable inventories are excluded."));
+        foreach (var snapshot in data.Saved)
+        {
+            var entry = ActionButton(snapshot.Name, () =>
+            {
+                selection = snapshot.Name;
+                GoTo(1);
+                return Task.CompletedTask;
+            });
+            var fields = Lines(RustyUi.Cells((RustyUi.Cell(snapshot.Name), 1.7),
+                (RustyUi.Cell($"{snapshot.Windows} windows", true, true), 1)), Hint(snapshot.Time));
+            if (snapshot.Counts != null) fields.Children.Add(Hint(snapshot.Counts));
+            entry.Content = Row(new FontIcon { Glyph = "\uE7F8", FontSize = 15 }, fields,
+                new FontIcon { Glyph = "\uE76C", FontSize = 12 });
+            entry.Style = StyleFor("SubtleButtonStyle");
+            entry.Padding = new(6, 8, 6, 8);
+            entry.HorizontalAlignment = entry.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+            AutomationProperties.SetName(entry, $"Compare {snapshot.Name}, {snapshot.Time}, {snapshot.Windows} windows, {snapshot.Counts}");
+            list.Children.Add(entry);
+        }
+        return Card(list);
     }
 
     private void DrawDesk(DeskData data)
@@ -216,9 +283,9 @@ public sealed partial class MainWindow
         if (data.Live is not { } live)
         {
             SetWatch(false);
-            desk.Children.Add(Card(Stack(Heading("Take a reading"),
-                Wrap("Scan to see connected displays, titled windows, audio endpoints and present peripherals. Dock never records audio or screenshots. Nothing is saved until you name a snapshot."),
-                ActionButton("Scan this desk", Scan, true))));
+            desk.Children.Add(RustyUi.Empty("\uE7F4", "Take a reading",
+                "Use Scan now or press F5 to see displays, windows, audio endpoints and peripherals. Dock never records audio or screenshots. Nothing is saved until you name a snapshot."));
+            if (data.Saved.Length > 0) desk.Children.Add(SavedDesks(data));
             return;
         }
         var name = new TextBox { Header = "Snapshot name", Text = draft, MaxLength = 60, PlaceholderText = "Name this setup" };
@@ -240,44 +307,33 @@ public sealed partial class MainWindow
         var save = ActionButton("Save snapshot…", saveReading, true);
         save.IsEnabled = data.Issue == null;
         save.VerticalAlignment = VerticalAlignment.Bottom;
-        var top = Stack(Row(new FontIcon { Glyph = "\uE7F8" },
-            Stack(Heading($"{live.Displays.Length} displays  ·  {live.Rows.Count(r => r.Group == "Windows")} windows"),
-                Caption($"Last scan  ·  {live.Time}")), Caption("Read only")), Map(live.Displays));
-        var form = new Grid { ColumnSpacing = 10 };
-        form.ColumnDefinitions.Add(new ColumnDefinition());
-        form.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        form.Children.Add(name);
-        Grid.SetColumn(save, 1);
-        form.Children.Add(save);
-        top.Children.Add(form);
-        top.Children.Add(Caption("Watching only refreshes this inventory. It pauses during review and while editing. No settings are applied."));
-        desk.Children.Add(Card(top));
-        if (data.Saved.Length != 0)
-        {
-            var recognized = Stack(Heading("Recognized hardware"), Caption("Only matching hardware IDs count. Unreadable inventories are excluded."));
-            foreach (var snapshot in data.Saved)
-            {
-                var entry = ActionButton(snapshot.Name, () =>
-                {
-                    selection = snapshot.Name;
-                    GoTo(1);
-                    return Task.CompletedTask;
-                });
-                entry.Content = Stack(Label(snapshot.Name), Caption(snapshot.Counts ?? "Unknown hardware"));
-                entry.HorizontalAlignment = HorizontalAlignment.Stretch;
-                entry.HorizontalContentAlignment = HorizontalAlignment.Left;
-                recognized.Children.Add(entry);
-            }
-            desk.Children.Add(Card(recognized));
-        }
+        ToolTipService.SetToolTip(save, "Save this scan (Ctrl+S)");
+        var map = Card(Stack(Row(new FontIcon { Glyph = "\uE7F8", FontSize = 16 },
+            DeskTitle($"{live.Displays.Length} displays  ·  {live.Rows.Count(r => r.Group == "Windows")} windows"),
+            RustyUi.Badge("Read only")), Map(live.Displays, 132)));
+        var snapshot = Card(Stack(Lines(DeskTitle("Last scan"), Hint(live.Time)), name, save,
+            Hint("Watch refreshes the inventory only. It pauses during review and while editing.")));
+        desk.Children.Add(RustyUi.Pair(map, snapshot, 688, 1.35));
+        var inventory = Inventory(live);
+        var history = Stack();
         if (data.Events.Length > 0)
         {
             var events = Stack();
             foreach (string item in data.Events) events.Children.Add(Wrap(item));
-            desk.Children.Add(new Expander { Header = $"Recent connections · {data.Events[0]}", Content = events, HorizontalAlignment = HorizontalAlignment.Stretch });
+            history.Children.Add(new Expander
+            {
+                Header = Lines(DeskTitle($"Recent connections · {data.Events.Length}"), Hint(data.Events[0])), Content = events,
+                HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch
+            });
         }
+        if (data.Saved.Length > 0) history.Children.Add(SavedDesks(data));
+        desk.Children.Add(history.Children.Count == 0 ? inventory : RustyUi.Pair(inventory, history, 840, 1.55));
+    }
+
+    private StackPanel Inventory(Reading live)
+    {
         string[] sections = ["Displays", "Windows", "Sound", "Peripherals"];
-        var group = new ComboBox { MinWidth = 160 };
+        var group = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
         bool Unavailable(string section) => section == "Sound" && !live.AudioKnown || section == "Peripherals" && !live.DevicesKnown;
         foreach (string section in sections) group.Items.Add(Unavailable(section) ? $"{section} (unknown)" : $"{section} ({live.Rows.Count(item => item.Group == section)})");
         group.SelectedIndex = category;
@@ -285,31 +341,46 @@ public sealed partial class MainWindow
         inventoryQuery = filter;
         AutomationProperties.SetName(group, "Inventory");
         AutomationProperties.SetName(filter, "Search inventory");
-        var rows = Stack();
+        ToolTipService.SetToolTip(filter, "Search inventory (Ctrl+F)");
+        var rows = Lines();
         void Filter()
         {
             category = Math.Max(0, group.SelectedIndex);
             query = filter.Text;
             rows.Children.Clear();
-            foreach (var item in live.Rows.Where(i => i.Group == sections[category] &&
-                         $"{i.Name} {i.Detail} {i.Id}".Contains(query.Trim(), StringComparison.OrdinalIgnoreCase)))
+            string section = sections[category];
+            string needle = query.Trim();
+            int index = -1;
+            foreach (var item in live.Rows.Where(i => i.Group == section))
             {
-                var id = Wrap(item.Id);
+                index++;
+                if (!$"{item.Name} {item.Detail} {item.Id}".Contains(needle, StringComparison.OrdinalIgnoreCase)) continue;
+                var id = Wrap(string.IsNullOrWhiteSpace(item.Id) ? "Unavailable" : item.Id);
                 id.IsTextSelectionEnabled = true;
-                rows.Children.Add(new Expander
+                var row = new Expander
                 {
                     HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                    Header = Stack(Label(item.Name), Caption(item.Detail)), Content = id
-                });
+                    Header = section == "Displays" && index < live.Displays.Length
+                        ? DisplayLine(live.Displays[index], index)
+                        : RustyUi.Pair(RustyUi.Cell(item.Name), Hint(item.Detail), 420),
+                    Content = Lines(Wrap(item.Name), Hint(section == "Windows" ? "Application path" : "Device ID"), id)
+                };
+                AutomationProperties.SetName(row, $"{item.Name} · {item.Detail}");
+                rows.Children.Add(row);
             }
-            if (rows.Children.Count == 0) rows.Children.Add(Caption(Unavailable(sections[category])
-                ? "This inventory couldn't be read. Rescan to check it." : "No matching items in this reading."));
+            if (rows.Children.Count == 0)
+            {
+                bool unavailable = Unavailable(section);
+                rows.Children.Add(unavailable
+                    ? RustyUi.Empty("\uE7BA", $"{section} unavailable", "This inventory couldn't be read. Rescan to check it.")
+                    : RustyUi.Empty("\uE721", needle.Length > 0 ? "No matching items" : $"No items in {section}",
+                        needle.Length > 0 ? "Try a different name or clear the search." : "Scan again after connecting hardware or opening an app."));
+            }
         }
         group.SelectionChanged += (_, _) => { filter.Text = ""; Filter(); };
         filter.TextChanged += (_, _) => Filter();
         Filter();
-        desk.Children.Add(Row(new FontIcon { Glyph = "\uE721" }, filter, group));
-        desk.Children.Add(rows);
+        return Stack(RustyUi.Pair(filter, group, 476, 1.6), rows);
     }
 
     private void Notices(StackPanel page, DeskData data)
@@ -317,7 +388,7 @@ public sealed partial class MainWindow
         foreach (string warning in data.Warnings) page.Children.Add(Wrap(warning));
         if (data.Messages.Length > 0)
         {
-            var report = Stack(Heading(data.Messages[0]));
+            var report = Stack(DeskTitle(data.Messages[0]));
             foreach (string text in data.Messages.Skip(1)) report.Children.Add(Wrap(text));
             report.Children.Add(ActionButton("Dismiss result", async () =>
             {
@@ -336,30 +407,32 @@ public sealed partial class MainWindow
         Notices(page, data);
         if (undo ? data.Point == null : data.Saved.Length == 0)
         {
-            page.Children.Add(Card(Stack(Heading(undo ? "No restore point" : "No saved desks"),
-                Wrap(undo ? "Applying a snapshot first saves a point for just the selected settings. Rolling back never replaces it."
-                          : "Scan your setup and save a named snapshot to compare it later."))));
+            page.Children.Add(RustyUi.Empty(undo ? "\uE777" : "\uE8B7", undo ? "No restore point" : "No saved desks",
+                undo ? "Applying a snapshot first saves a point for just the selected settings. Rolling back never replaces it."
+                     : "Scan your setup and save a named snapshot to compare it later."));
+            page.Children.Add(ActionButton("Go to this desk", () => { GoTo(0); return Task.CompletedTask; }));
             return;
         }
         if (data.Live == null)
         {
-            page.Children.Add(Card(Stack(Heading("A fresh scan is needed"), Wrap("Compare against your connected devices and open windows."), ActionButton("Scan now", Scan, true))));
+            page.Children.Add(RustyUi.Empty("\uE7F8", "A fresh scan is needed", "Scan now to compare against your connected devices and open windows."));
         }
         var options = Stack();
         var target = new ComboBox { Header = "Saved desk", HorizontalAlignment = HorizontalAlignment.Stretch };
+        var summary = Hint("");
+        summary.VerticalAlignment = VerticalAlignment.Center;
         if (undo)
         {
-            options.Children.Add(Heading($"Restore point  ·  {data.Point}"));
-            options.Children.Add(Wrap("Only exact open window matches and connected outputs are eligible. The point stays available after rollback."));
+            options.Children.Add(Lines(DeskTitle($"Restore point  ·  {data.Point}"), summary));
+            options.Children.Add(Hint("Only exact open window matches and connected outputs are eligible. The point stays available after rollback."));
         }
         else
         {
             foreach (var s in data.Saved)
                 target.Items.Add($"{s.Name}  ·  {s.Time}  ·  {s.Windows} windows");
             target.SelectedIndex = Math.Max(0, Array.FindIndex(data.Saved, s => s.Name == selection));
-            options.Children.Add(target);
+            options.Children.Add(data.Live == null ? target : RustyUi.Pair(target, summary, 648, 1.45));
         }
-        var summary = Wrap("");
         var fallback = new ComboBox { Header = "When a saved display is missing or unidentified", HorizontalAlignment = HorizontalAlignment.Stretch };
         fallback.Items.Add("Leave its windows alone");
         if (data.Live is { } live)
@@ -367,8 +440,7 @@ public sealed partial class MainWindow
             foreach (var monitor in live.Displays)
                 fallback.Items.Add($"Use display {fallback.Items.Count} · {monitor.Name} · {monitor.Bounds.W} × {monitor.Bounds.H}");
             fallback.SelectedIndex = Array.FindIndex(live.Displays, m => m.Id == fallbackDisplay) + 1;
-            options.Children.Add(summary);
-            options.Children.Add(Wrap("Review only open window positions and exact playback outputs. Extra windows, hardware and default routes stay unchanged."));
+            options.Children.Add(Hint("Review open window positions and exact playback outputs. Extra windows, hardware and default routes stay unchanged."));
             options.Children.Add(fallback);
         }
         var choices = Stack();
@@ -378,10 +450,11 @@ public sealed partial class MainWindow
         {
             choices.Children.Clear();
             selection = Current()?.Name ?? selection;
-            summary.Text = $"{data.Live?.Time}  ·  {Current()?.Counts ?? "Recovery comparison"}";
+            summary.Text = data.Live == null ? "" : $"Last scan  ·  {data.Live.Time}" +
+                (Current()?.Counts is string counts ? $"\n{counts}" : "");
         }
         Clear();
-        var commands = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+        var commands = RustyUi.Toolbar();
         if (data.Live is { } reading)
         {
             var details = Stack();
@@ -404,6 +477,7 @@ public sealed partial class MainWindow
                 reviewing = false;
                 int own = ++generation;
                 Clear();
+                details.Children.Clear();
                 comparing++;
                 review.IsEnabled = false;
                 if (prepare) fallback.IsEnabled = target.IsEnabled = false;
@@ -415,32 +489,24 @@ public sealed partial class MainWindow
                     fallback.Visibility = ShowIf(response.GetProperty("fallbackNeeded").GetBoolean());
                     var rows = response.GetProperty("rows").Deserialize<Difference[]>(DockJson) ?? [];
                     var saved = response.GetProperty("displays").Deserialize<Monitor[]>(DockJson) ?? [];
-                    details.Children.Clear();
-                    var maps = new Grid { ColumnSpacing = 16 };
-                    maps.ColumnDefinitions.Add(new());
-                    maps.ColumnDefinitions.Add(new());
-                    maps.Children.Add(Stack(Caption("Saved displays"), Map(saved)));
-                    var now = Stack(Caption("Current displays"), Map(reading.Displays));
-                    Grid.SetColumn(now, 1);
-                    maps.Children.Add(now);
-                    details.Children.Add(maps);
+                    details.Children.Add(RustyUi.Pair(MapKey(undo ? "Restore point displays" : "Saved displays", saved),
+                        MapKey("Current displays", reading.Displays), 654));
                     int count = rows.Count(r => r.Enabled);
-                    details.Children.Add(Heading($"{count} restorable  ·  {rows.Length - count} notes"));
-                    review.IsEnabled = count > 0 && data.Issue == null;
+                    details.Children.Add(Hint($"{count} restorable  ·  {rows.Length - count} read-only notes"));
+                    review.IsEnabled = !prepare && count > 0 && data.Issue == null;
                     if (prepare)
                     {
                         reviewing = true;
-                        choices.Children.Add(ActionButton("Cancel review", () => Compare(false)));
-                        choices.Children.Add(Caption("Watch is paused during review. Nothing changes until you confirm."));
+                        choices.Children.Add(RustyUi.Toolbar(ActionButton("Cancel review", () => Compare(false)),
+                            Hint("Watch is paused. Nothing changes until you confirm.")));
                         ShowReview(choices, rows, undo, version, data.Issue == null);
                         choices.StartBringIntoView();
                     }
                     else
                     {
                         foreach (var row in rows)
-                            choices.Children.Add(Card(Stack(Caption(!row.Enabled ? "Read only" : row.Audio ? "Playback" : "Window placement"),
-                                Label(row.Label), Wrap(row.Detail))));
-                        if (rows.Length == 0) choices.Children.Add(Caption("No differences to act on. Extra windows are left alone."));
+                            choices.Children.Add(ChangeLine(row));
+                        if (rows.Length == 0) choices.Children.Add(RustyUi.Empty("\uE73E", "No differences to apply", "Extra windows are left alone."));
                     }
                 }
                 finally { comparing--; fallback.IsEnabled = target.IsEnabled = true; }
@@ -470,20 +536,30 @@ public sealed partial class MainWindow
         page.Children.Add(choices);
     }
 
+    private static Grid ChangeLine(Difference change)
+    {
+        string scope = !change.Enabled ? "Read only" : change.Increase ? "Playback increase" :
+            change.Audio ? "Playback" : "Window placement";
+        return RustyUi.Pair(Lines(RustyUi.Badge(scope), Wrap(change.Label)), Wrap(change.Detail), 590, .85);
+    }
+
     private void ShowReview(StackPanel choices, Difference[] rows, bool undo, long version, bool writable)
     {
         if (rows.Length == 0) { choices.Children.Add(Heading("Everything matches this reading.")); return; }
         var actions = new List<(CheckBox Check, Difference Change)>();
         var notes = Stack();
-        var count = Heading("");
+        var count = DeskTitle("");
         choices.Children.Add(count);
-        choices.Children.Add(Wrap("Only unique title matches on identified displays start checked. Verify every playback increase, fallback and changed title."));
+        choices.Children.Add(Hint("Only unique title matches on identified displays start checked. Verify every playback increase, fallback and changed title."));
+        var selectionTools = RustyUi.Toolbar();
+        choices.Children.Add(selectionTools);
         foreach (var d in rows)
         {
-            var row = Stack(Label(d.Label), Wrap(d.Detail));
+            var row = ChangeLine(d);
             if (!d.Enabled) { notes.Children.Add(row); continue; }
-            var check = new CheckBox { Content = row, IsChecked = d.Selected, HorizontalAlignment = HorizontalAlignment.Stretch };
-            AutomationProperties.SetName(check, $"{d.Label} · {d.Detail}");
+            var check = new CheckBox { Content = row, IsChecked = d.Selected, HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch };
+            AutomationProperties.SetName(check, $"{(d.Increase ? "Playback increase · " : "")}{d.Label} · {d.Detail}");
             actions.Add((check, d));
             choices.Children.Add(Card(check));
         }
@@ -496,19 +572,18 @@ public sealed partial class MainWindow
             }
             foreach (var entry in actions) entry.Check.Click += (_, _) => Counts();
             Counts();
-            var select = Stack(ActionButton("Clear selection", () =>
+            selectionTools.Children.Add(ActionButton("Clear selection", () =>
             {
                 foreach (var entry in actions) entry.Check.IsChecked = false;
                 Counts();
                 return Task.CompletedTask;
-            }), ActionButton("Reset to exact matches", () =>
+            }));
+            selectionTools.Children.Add(ActionButton("Reset to exact matches", () =>
             {
                 foreach (var entry in actions) entry.Check.IsChecked = entry.Change.Selected;
                 Counts();
                 return Task.CompletedTask;
             }));
-            select.Orientation = Orientation.Horizontal;
-            choices.Children.Insert(4, select);
             var apply = ActionButton(undo ? "Roll back selected…" : "Apply selected…", async () =>
             {
                 var selected = actions.Where(a => a.Check.IsChecked == true).Select(a => a.Change).ToArray();
